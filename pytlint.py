@@ -11,9 +11,9 @@ reports almost none of them. The two that cost the most time:
             ...
 
 The dialog greys out or refuses to open, with no traceback and no message. The
-second flavour is worse, because it succeeds: execute calls arcpy.AddError(...)
-and then returns instead of raising, so the tool prints red text, reports
-"Completed successfully", and the scheduled task wrapping it exits 0 forever.
+second flavour fails without saying why: execute wraps the work in a bare except,
+calls arcpy.AddError(...) with a fixed message and returns, so the exception
+that caused the failure is gone.
 
 pylint and flake8 are better Python linters than this will ever be, and you
 should run them too. They do not know what a .pyt is. They cannot tell you that
@@ -39,8 +39,8 @@ catches Exception, writes the traceback to a log and returns exits 0 too, and
 Task Scheduler has reported it healthy every night since it broke. That mode
 drops every Toolbox rule and keeps the four that apply to a script.
 
-Exit codes: 0 clean, 1 an error-severity finding, 2 a file could not be read,
-64 usage error.
+Exit codes: 0 clean, 1 an error-severity finding, 2 a file could not be read or
+argparse refused the command line, 64 no path or an unknown rule code.
 """
 
 from __future__ import print_function
@@ -120,6 +120,9 @@ RULES = (
 # false positive -- PYT012 alone is why "pytlint some_script.py" was useless.
 # This is a keep list rather than a drop list on purpose: a rule added later
 # is about a toolbox until somebody decides otherwise, and stays out of here.
+# The finding for a file that could not be parsed. No filter may remove it.
+UNPARSED = "PYT000"
+
 SCRIPT_CODES = ("PYT000", "PYT021", "PYT022", "PYT023", "PYT024")
 
 # Rules that are off unless --select names them. PYT024 is a house convention
@@ -257,17 +260,22 @@ def _mangled_path(text):
     """The control character a string escape left in a path literal, else None.
 
     Read from the value ast already decoded, never from the source text. That
-    is the whole trick: "C:\082719.gdb" is C:, a NUL byte, then 82719.gdb,
+    is the whole trick: "C:\0987.gdb" is C:, a NUL byte, then 987.gdb,
     because \0 is a valid octal escape and Python ate the separator. Letting
     the parser do the decoding also settles the case that catches every
     hand-written scanner -- \0, \07 and \007 are one escape each, not two.
 
-    Path-shaped means a drive-letter prefix or a surviving backslash. An
-    extension list was tried and dropped: it fired on docstrings that mention
-    a .gdb and happen to hold a newline.
+    Path-shaped means a drive letter followed by a separator or by the
+    control character that ate it, a leading backslash, or a surviving
+    backslash in a string with no space in it. A bare backslash was tried and
+    dropped: it fired on a multi-line docstring that quotes a UNC example. So
+    did an extension list, on a docstring that mentions a .gdb and holds a
+    newline.
     """
-    drive = len(text) > 1 and text[0].isalpha() and text[1] == ":"
-    if not (drive or "\\" in text):
+    drive = (len(text) > 2 and text[0].isalpha() and text[1] == ":"
+             and (text[2] in "/\\" or ord(text[2]) < 32))
+    if not (drive or text.startswith("\\") or
+            ("\\" in text and " " not in text)):
         return None
     for char in text:
         if ord(char) < 32:
@@ -328,11 +336,19 @@ TRACEBACK_CALLS = ("format_exc", "print_exc", "format_exception", "exception")
 
 
 def _reports_failure(handler):
-    """True when the handler re-raises, or puts the traceback somewhere."""
+    """True when the handler re-raises, or puts the traceback somewhere.
+
+    A bare Name counts only when it is called. "except Exception as exception"
+    binds that name, and formatting the bound exception into a message does not
+    report the traceback.
+    """
+    called = set(node.func for node in ast.walk(handler)
+                 if isinstance(node, ast.Call))
     for node in ast.walk(handler):
         if isinstance(node, ast.Raise):
             return True
-        if isinstance(node, ast.Name) and node.id in TRACEBACK_CALLS:
+        if isinstance(node, ast.Name) and node.id in TRACEBACK_CALLS and (
+                node.id != "exception" or node in called):
             return True
         if isinstance(node, ast.Attribute) and node.attr in TRACEBACK_CALLS:
             return True
@@ -449,14 +465,32 @@ def _abbrev_guard(call):
     return False
 
 
+def _mentions_abbrev(fn):
+    """True when the function body names allow_abbrev in any way.
+
+    A keyword, an attribute, or a string key such as kw["allow_abbrev"] = False
+    all count. The body is read, not run, so any mention makes the verdict
+    undecidable and the call site is not reported.
+    """
+    for node in ast.walk(fn):
+        if isinstance(node, ast.keyword) and node.arg == "allow_abbrev":
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == "allow_abbrev":
+            return True
+        if isinstance(node, ast.Constant) and node.value == "allow_abbrev":
+            return True
+    return False
+
+
 def _parser_classes(tree):
-    """ArgumentParser subclasses in the file, mapped to "has its own __init__".
+    """ArgumentParser subclasses in the file, mapped to "may set its own guard".
 
     A tool that subclasses ArgumentParser only to override error() builds its
     parser as _Parser(...), and a rule that knew only the name ArgumentParser
-    passed that parser while argparse read --ap as --apply. A subclass with
-    its own __init__ may pass allow_abbrev=False to super(), so its guard is
-    not decidable from the call site.
+    passed that parser while argparse read --ap as --apply. A subclass whose
+    own __init__ names allow_abbrev may set the guard there, so its guard is
+    not decidable from the call site. An __init__ that never names it cannot
+    set it, so the call site decides, exactly as for a subclass with none.
     """
     classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
     found = {}
@@ -472,7 +506,9 @@ def _parser_classes(tree):
                 name = _dotted(base)
                 last = name.split(".")[-1] if name else None
                 if last == "ArgumentParser" or last in found:
-                    found[cls.name] = "__init__" in _methods(cls) or \
+                    init = _methods(cls).get("__init__")
+                    found[cls.name] = (init is not None and
+                                       _mentions_abbrev(init)) or \
                         found.get(last, False)
                     grew = True
                     break
@@ -528,7 +564,8 @@ def _unguarded_write_parsers(tree):
         if not isinstance(func, ast.Attribute) or func.attr != "add_argument":
             continue
         record = bound.get(_dotted(func.value))
-        if record is not None and record["apply"] is None and                 any(_string(arg) == WRITE_FLAG for arg in node.args):
+        if record is not None and record["apply"] is None and any(
+                _string(arg) == WRITE_FLAG for arg in node.args):
             record["apply"] = node.lineno
     return [(r["line"], r["factory"], r["apply"]) for r in records
             if r["apply"] is not None and r["guard"] is False]
@@ -634,14 +671,64 @@ def _collect_parameters(fn):
     and hide the index overrun this tool exists to find.
     """
     params = []
+    by_call = {}
     for node in ast.walk(fn):
         if _is_parameter_call(node):
-            params.append(ParamInfo(node.lineno,
-                                    _keyword(node, "name"),
-                                    _keyword(node, "parameterType"),
-                                    _keyword(node, "direction")))
+            by_call[node] = ParamInfo(node.lineno,
+                                      _keyword(node, "name"),
+                                      _keyword(node, "parameterType"),
+                                      _keyword(node, "direction"))
+            params.append(by_call[node])
     params.sort(key=lambda p: p.line)
+    ordered = _returned_order(fn, by_call)
+    if ordered is not None:
+        params = ordered + [p for p in params if p not in ordered]
     return params, _returned_count(fn)
+
+
+def _returned_order(fn, by_call):
+    """The ParamInfo list in the order getParameterInfo returns it, else None.
+
+    The dialog shows, and arcpy indexes, the returned order, not the order the
+    Parameter objects were built in. Only a single return of a literal list or
+    tuple is read, and only when every element is a name bound once to a
+    Parameter call or a Parameter call itself. Anything else keeps source
+    order, which is right whenever the two orders agree.
+    """
+    bound = {}
+    lists = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if node.value in by_call:
+                bound.setdefault(target.id, []).append(by_call[node.value])
+            elif isinstance(node.value, (ast.List, ast.Tuple)):
+                lists.setdefault(target.id, []).append(node.value)
+    returns = [node.value for node in ast.walk(fn)
+               if isinstance(node, ast.Return) and node.value is not None]
+    if len(returns) != 1:
+        return None
+    value = returns[0]
+    if isinstance(value, ast.Name):
+        if len(lists.get(value.id, ())) != 1 or value.id in _mutated_names(fn):
+            return None
+        value = lists[value.id][0]
+    if not isinstance(value, (ast.List, ast.Tuple)):
+        return None
+    ordered = []
+    for element in value.elts:
+        if isinstance(element, ast.Name) and len(bound.get(element.id, ())) == 1:
+            ordered.append(bound[element.id][0])
+        elif element in by_call:
+            ordered.append(by_call[element])
+        else:
+            return None
+    if len(set(map(id, ordered))) != len(ordered):
+        return None
+    return ordered
 
 
 def _written_indexes(fn, pname):
@@ -849,10 +936,10 @@ def _check_tool_class(cls, out, is_toolbox=False):
             elif error_line is not None and _is_bare_return(stmt):
                 out.append(Finding(
                     "PYT006", stmt.lineno,
-                    "execute reports an error at line %d and then returns. The "
-                    "tool prints red text and still reports success, so the "
-                    "scheduled task wrapping it exits 0. Raise "
-                    "arcpy.ExecuteError instead." % error_line))
+                    "execute reports an error at line %d and then returns "
+                    "instead of raising. Raise arcpy.ExecuteError, so the stop "
+                    "is in the code and does not depend on how the caller "
+                    "reads the error message." % error_line))
                 error_line = None
 
     # ---- a broad except that leaves nothing to debug
@@ -870,9 +957,9 @@ def _check_tool_class(cls, out, is_toolbox=False):
             out.append(Finding(
                 "PYT020", handler.lineno,
                 "execute catches every exception here and then neither "
-                "re-raises nor reports the traceback, so the failure reaches "
-                "nobody. Call traceback.format_exc() into the message and "
-                "raise arcpy.ExecuteError."))
+                "re-raises nor reports the traceback, so the cause of the "
+                "failure is lost. Call traceback.format_exc() into the "
+                "message and raise arcpy.ExecuteError."))
 
 
 # The shapes that mean a tool list is decided while the toolbox loads. A
@@ -913,8 +1000,10 @@ def check_source(source, script=False):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(source)
-    except SyntaxError as exc:
-        return [Finding("PYT000", exc.lineno or 1, exc.msg or "invalid syntax")]
+    except (SyntaxError, ValueError) as exc:
+        # Python 3.9 to 3.11 raise ValueError, not SyntaxError, for a NUL byte.
+        return [Finding("PYT000", getattr(exc, "lineno", None) or 1,
+                        getattr(exc, "msg", None) or str(exc))]
 
     out = []
     classes = {}
@@ -1060,13 +1149,16 @@ def filter_findings(findings, select=None, ignore=None):
 
     An optional code is dropped unless select names it, so check_source can
     report everything and the default output still never carries one.
+
+    PYT000 is never dropped. A file that did not parse was not checked, and a
+    filtered report of "nothing to report" would pass a build on it.
     """
     kept = [f for f in findings
             if f.code not in OPTIONAL_CODES or f.code in (select or ())]
     if select:
-        kept = [f for f in kept if f.code in select]
+        kept = [f for f in kept if f.code in select or f.code == UNPARSED]
     if ignore:
-        kept = [f for f in kept if f.code not in ignore]
+        kept = [f for f in kept if f.code not in ignore or f.code == UNPARSED]
     return kept
 
 
@@ -1453,6 +1545,76 @@ def self_test():
         return [p0, p1]
 '''), "PYT003"),
           "Required before Optional, the order the dialog uses, is silent")
+    # The dialog shows the order getParameterInfo returns, and that order is
+    # not always the order the Parameter objects were built in.
+    check(_silent(order.replace("return [p0, p1]", "return [p1, p0]"), "PYT003"),
+          "Required returned first is silent although the Optional one is "
+          "built first  <-- pinned defect")
+    swapped = _pyt('''class Demo(object):
+    def getParameterInfo(self):
+        p0 = arcpy.Parameter(name="a", parameterType="Required", direction="Input")  #@
+        p1 = arcpy.Parameter(name="b", parameterType="Optional", direction="Input")
+        return [p1, p0]
+''')
+    check(_fires(swapped, "PYT003"),
+          "Required returned after Optional fires although it is built first")
+
+    def returned_names(*lines):
+        """Parameter names in the order _collect_parameters hands them on."""
+        src = "def getParameterInfo(self):\n" + "".join(
+            "    " + line + "\n" for line in lines)
+        return [p.name for p in _collect_parameters(ast.parse(src).body[0])[0]]
+
+    ma = 'a = arcpy.Parameter(name="a")'
+    mb = 'b = arcpy.Parameter(name="b")'
+    mc = 'c = arcpy.Parameter(name="c")'
+    check(returned_names(ma, mb, "return [b, a]") == ["b", "a"],
+          "parameters come in the order the list returns them")
+    check(returned_names(ma, mb, "n = 5", "self.x = a", "return (b, a)")
+          == ["b", "a"],
+          "a returned tuple counts, and assignments to non-parameters are skipped")
+    check(returned_names(ma, mb, "params = [b, a]", "return params")
+          == ["b", "a"],
+          "the Esri template shape params = [...] then return params is read")
+    check(returned_names("return [arcpy.Parameter(name='b'), "
+                         "arcpy.Parameter(name='a')]") == ["b", "a"],
+          "Parameter calls written inside the returned list are read in place")
+    check(returned_names(ma, mb, mc, "return [c, a]") == ["c", "a", "b"],
+          "a Parameter built and never returned follows the returned ones")
+    check(returned_names(ma, mb, "if a:", "    return [b, a]", "return [a, b]")
+          == ["a", "b"],
+          "two returns keep source order, because the order is not decidable")
+    check(returned_names(ma, mb, "params = [b, a]", "params.append(a)",
+                         "return params") == ["a", "b"],
+          "a list that grows keeps source order")
+    check(returned_names(ma, mb, "return [b, helper()]") == ["a", "b"]
+          and returned_names(ma, mb, "return [b, b]") == ["a", "b"]
+          and returned_names(ma, mb, "return a") == ["a", "b"]
+          and returned_names(ma, mb, "return build()") == ["a", "b"]
+          and returned_names(ma, mb, "return") == ["a", "b"]
+          and returned_names(ma, 'a = arcpy.Parameter(name="a2")', mb,
+                             "return [b, a]") == ["a", "a2", "b"],
+          "an unreadable return keeps source order: a helper element, a "
+          "repeated element, a bare name, a call, no value, a name bound twice")
+
+    # ---- the same, for the Output index execute has to write
+    out_first = _pyt('''class Demo(object):
+    def getParameterInfo(self):
+        out_fc = arcpy.Parameter(name="out_fc", parameterType="Required", direction="Output")  #@
+        in_fc = arcpy.Parameter(name="in_fc", parameterType="Required", direction="Input")
+        return [in_fc, out_fc]
+
+    def execute(self, parameters, messages):
+        parameters[1].value = "x"
+''')
+    check(_silent(out_first, "PYT005"),
+          "an Output built first and returned second is written at index 1, "
+          "which is silent  <-- pinned defect")
+    never_written = out_first.replace('parameters[1].value = "x"',
+                                      'parameters[0].value = "x"')
+    check(_fires(never_written, "PYT005"),
+          "and the same tool fires when only index 0 is written  "
+          "<-- pinned defect")
 
     # ---- a value set where Pro has already read it
     late_value = _pyt('''class Demo(object):
@@ -1510,8 +1672,10 @@ def self_test():
 ''')
     check(_fires(soft_fail, "PYT006"),
           "AddError followed by a bare return fires on the return")
-    check("exits 0" in _message_for(soft_fail, "PYT006"),
-          "the message says the caller still sees a success")
+    check("exits 0" not in _message_for(soft_fail, "PYT006")
+          and "Raise arcpy.ExecuteError" in _message_for(soft_fail, "PYT006"),
+          "the message names the fix and makes no claim about the exit code "
+          "of a caller, which did not reproduce  <-- pinned defect")
     check(_silent(soft_fail.replace("            return  #@",
                                     "            raise arcpy.ExecuteError  #@"),
                   "PYT006"),
@@ -2071,6 +2235,16 @@ class Demo(object):
     check(_silent(swallowed.replace('messages.addErrorMessage("the tool failed")',
                                     "messages.addErrorMessage(format_exc())"), "PYT020"),
           "format_exc imported by name reports the traceback just as well")
+    bound_exception = swallowed.replace(
+        "except Exception:  #@", "except Exception as exception:  #@").replace(
+        'messages.addErrorMessage("the tool failed")',
+        'messages.addErrorMessage("failed: %s" % exception)')
+    check(_fires(bound_exception, "PYT020"),
+          "an exception bound as the name exception and only formatted into "
+          "the message is not a traceback  <-- pinned defect")
+    check(_silent(swallowed.replace('messages.addErrorMessage("the tool failed")',
+                                    'exception("the tool failed")'), "PYT020"),
+          "exception() imported from logging is called, so it is silent")
     check(_silent(swallowed.replace('messages.addErrorMessage("the tool failed")',
                                     'raise arcpy.ExecuteError("failed")'), "PYT020"),
           "a handler that re-raises is silent, because Pro is then told")
@@ -2135,49 +2309,65 @@ if PKG_ROOT not in sys.path:
           "and that whole toolbox is still clean, not clean apart from one rule")
 
     # ---- a path literal whose backslash the parser ate
-    # The defect is invisible in the source line: "C:\082719.gdb" reads as a
-    # path and is C:, a NUL byte, then 82719.gdb. Reproduced before the rule
-    # was written -- len() is 12, not 13, and ruff --select ALL --isolated
+    # The defect is invisible in the source line: "C:\0987.gdb" reads as a
+    # path and is C:, a NUL byte, then 987.gdb. Reproduced before the rule
+    # was written -- len() is 10, not 11, and ruff --select ALL --isolated
     # reports only D100 and CPY001 on the same file.
     mangled = r"""import arcpy
 
-GDB = "C:\082719.gdb"  #@
+GDB = "C:\0987.gdb"  #@
 """ + CLEAN
     check(_fires(mangled, "PYT022"),
           "a path literal holding a valid escape fires on that line")
     check("chr(0)" in _message_for(mangled, "PYT022"),
           "the message names the character the escape left behind, so the "
           "reader can see why a path that looks right does not open")
-    check(_silent(mangled.replace(r'"C:\082719.gdb"', r'r"C:\082719.gdb"'),
+    check(_silent(mangled.replace(r'"C:\0987.gdb"', r'r"C:\0987.gdb"'),
                   "PYT022"),
           "the raw string spelling of the same path is the fix, and is silent")
-    check(_silent(mangled.replace(r'"C:\082719.gdb"', r'"C:\\082719.gdb"'),
+    check(_silent(mangled.replace(r'"C:\0987.gdb"', r'"C:\\0987.gdb"'),
                   "PYT022"),
           "the doubled backslash spelling is the other fix, and is silent")
     # The load-bearing case, and the reason this rule reads the value ast
     # decoded instead of scanning the source for backslashes. A hand-written
     # scanner reads \0 and stops, and reports chr(0) followed by a literal 7.
     # Python reads \07 as one escape, and the character is chr(7).
-    octal = mangled.replace(r'"C:\082719.gdb"', r'"C:\07Streets.shp"')
+    octal = mangled.replace(r'"C:\0987.gdb"', r'"C:\07Streets.shp"')
     check(_fires(octal, "PYT022"),
           "a three character octal escape fires as well as a one character one")
     check("chr(7)" in _message_for(octal, "PYT022"),
           "an octal escape is read whole, so the character is chr(7), not "
           "chr(0) followed by a 7  <-- pinned defect")
-    check(_fires(mangled.replace(r'"C:\082719.gdb"',
+    check(_fires(mangled.replace(r'"C:\0987.gdb"',
                                  r'"\\fileserver\gis\007_streets"'), "PYT022"),
           "a UNC path loses its separator the same way and fires the same rule")
-    check(_silent(mangled.replace(r'"C:\082719.gdb"', r'"col1\tcol2"'), "PYT022"),
+    check(_silent(mangled.replace(r'"C:\0987.gdb"', r'"col1\tcol2"'), "PYT022"),
           "a tab separated header is not path shaped, so the tab is not a "
           "consumed separator and nothing is reported")
-    check(_silent(mangled.replace(r'"C:\082719.gdb"', r'"loaded\n"'), "PYT022"),
+    check(_silent(mangled.replace(r'"C:\0987.gdb"', r'"loaded\n"'), "PYT022"),
           "a newline in a message string is not this rule")
-    check(_silent(mangled.replace(r'"C:\082719.gdb"',
+    check(_silent(mangled.replace(r'"C:\0987.gdb"',
                                   r'"""Copy a .gdb\nsomewhere else."""'),
                   "PYT022"),
           "a docstring that mentions a geodatabase and holds a newline stays "
           "silent, which an extension list in the shape test did not  "
           "<-- pinned defect")
+    unc_doc = mangled.replace(
+        r'"C:\0987.gdb"', r'"""Read a share such as \\\\server\\share.' + "\n"
+        + '\nReturns rows."""')
+    check(r"\\server" in unc_doc and _silent(unc_doc, "PYT022"),
+          "a multi-line docstring that quotes a UNC example is not a mangled "
+          "path  <-- pinned defect")
+    check(_fires(mangled.replace(r'"C:\0987.gdb"',
+                                 r'"\\file server\gis\007_streets"'), "PYT022"),
+          "a UNC path with a space in the server name still fires")
+    check(_fires(mangled.replace(r'"C:\0987.gdb"', r'"data\new\sub.shp"'),
+                 "PYT022"),
+          "a relative path with a surviving backslash and no space still fires")
+    check(_fires(mangled.replace(r'"C:\0987.gdb"', r'"D:\new_data"'), "PYT022"),
+          "a drive letter whose separator became a newline fires")
+    check(_silent(mangled.replace(r'"C:\0987.gdb"', '"A: loaded\\n"'), "PYT022"),
+          "a label such as A: followed by a newline is not a drive")
     check(_silent(CLEAN, "PYT022"),
           "a toolbox with no path literal in it is not reported")
 
@@ -2448,6 +2638,20 @@ class _Parser(_Base):
     check(_silent(own_init, "PYT024") and not prefix_writes(own_init, ["--ap"]),
           "a subclass with its own __init__ may set the guard there, so its "
           "call site is not reported, and this one does refuse --ap")
+    plain_init = subclassed.replace("    pass\n",
+                                    "    def __init__(self, **kw):\n"
+                                    "        kw.setdefault('description', 'x')\n"
+                                    "        super().__init__(**kw)\n")
+    check(_fires(plain_init, "PYT024") and prefix_writes(plain_init, ["--ap"]),
+          "a subclass whose own __init__ never names allow_abbrev is reported, "
+          "and run for real it reads --ap as --apply  <-- pinned defect")
+    check(_silent(plain_init.replace("super().__init__(**kw)",
+                                     "super().__init__(allow_abbrev=False, **kw)"),
+                  "PYT024"),
+          "the same __init__ passing allow_abbrev=False to super() is silent")
+    check(_silent(plain_init.replace("super().__init__(**kw)",
+                                     "self.allow_abbrev = False"), "PYT024"),
+          "and so is one that assigns the attribute")
 
     # Names are tracked in source order, so a later binding replaces an
     # earlier one. Each of these is a shape a real file holds.
@@ -2720,6 +2924,22 @@ class Toolbox(object):
         check(out.count("PYT000") == 1 and out.count("\n") == 1,
               "a syntax error reports one finding and stops, it does not crash")
 
+        # A file that did not parse was not checked. No filter may turn that
+        # into "nothing to report", or --select PYT024 --strict passes a build
+        # on a file the tool could not read.
+        for flags in (["--select", "PYT024", "--script", "--strict"],
+                      ["--select", "PYT001,PYT002,PYT006"],
+                      ["--ignore", "PYT000"]):
+            status, out, err = _run([broken_file] + flags)
+            check(status == 1 and out.count("PYT000") == 1,
+                  "%s still reports the file that did not parse and exits 1  "
+                  "<-- pinned defect" % " ".join(flags[:2]))
+        nul_file = write("Nul.pyt", "x = 1\0\n")
+        status, out, err = _run([nul_file])
+        check(status == 1 and out.count("PYT000") == 1,
+              "a NUL byte is a PYT000 finding on every Python version, never a "
+              "traceback  <-- pinned defect")
+
         status, out, err = _run([landmine])
         check(status == 1, "a toolbox that would throw on import is still linted")
         check("PYT001 error:" in out,
@@ -2768,6 +2988,9 @@ class Toolbox(object):
         # ---- more than one path at a time
         status, out, err = _run([clean_file, error_file])
         check(status == 1, "the worst exit code of several files wins")
+        check(_run([error_file, clean_file])[0] == 1
+              and _run([missing_file, clean_file])[0] == 2,
+              "and it wins whichever position it is in  <-- pinned defect")
         check(error_file in out and clean_file not in out,
               "a file with nothing to report stays quiet beside one that has "
               "findings, so the output is only the lines to act on")
